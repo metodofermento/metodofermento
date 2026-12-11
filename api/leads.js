@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import nodemailer from 'nodemailer';
 import ws from 'ws';
 import { AVISOS_A } from '../lib/avisos.js';
-import { limpiar, origenValido, motivoRechazo } from '../lib/antispam.js';
+import { limpiar, origenValido, motivoRechazo, verificarCaptcha } from '../lib/antispam.js';
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -34,6 +34,9 @@ export default async function handler(req, res) {
   try {
     const body = req.body || {};
     if (!origenValido(req)) return res.status(403).json({ error: 'Origen no permitido.' });
+    // "No soy un robot": con TURNSTILE_SECRET cargada es obligatorio. Sin captcha válido no se le manda mail al cliente.
+    const captcha = await verificarCaptcha(req, body.captcha);
+    if (captcha === false) return res.status(403).json({ error: 'No pudimos verificar que no sos un robot.' });
     const motivo = motivoRechazo(body);
     if (motivo) return res.status(400).json({ error: `Revisá el campo: ${motivo}.` });
     const nombre = limpiar(body.nombre, 80);
@@ -57,7 +60,7 @@ export default async function handler(req, res) {
       supabase.from('leads').select('id', { count: 'exact', head: true }).eq('email', email).gte('created_at', hace24h),
       supabase.from('leads').select('id', { count: 'exact', head: true }).gte('created_at', hace1h),
     ]);
-    if ((ultimaHora || 0) >= 10) return res.status(429).json({ error: 'Demasiadas solicitudes, probá más tarde.' });
+    if ((ultimaHora || 0) >= 5) return res.status(429).json({ error: 'Demasiadas solicitudes, probá más tarde.' });
     if ((mismoMail || 0) >= 1) return res.status(200).json({ status: 'ok', duplicado: true });
 
     // ── 1. Cargar precios desde Supabase ──────────────────────────
@@ -222,7 +225,7 @@ export default async function handler(req, res) {
 </table></td></tr></table></body></html>`;
 
     await Promise.all([
-      transporter.sendMail({
+      captcha !== true ? null : transporter.sendMail({
         from:    `"Celestia Management" <${process.env.SMTP_USER}>`,
         to:      email,
         replyTo: process.env.ADMIN_EMAIL,
@@ -238,7 +241,7 @@ export default async function handler(req, res) {
       }),
     ]);
 
-    return res.status(200).json({ status:'ok', id: lead?.id, totalARS, totalUSD });
+    return res.status(200).json({ status:'ok', id: lead?.id, totalARS, totalUSD, mailCliente: captcha === true });
 
   } catch(err) {
     console.error('Error en /api/leads:', err);
