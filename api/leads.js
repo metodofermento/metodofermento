@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import nodemailer from 'nodemailer';
 import ws from 'ws';
 import { AVISOS_A } from '../lib/avisos.js';
+import { limpiar, origenValido, motivoRechazo } from '../lib/antispam.js';
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -31,8 +32,33 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
   try {
-    const { nombre, email, tel, mods } = req.body;
-    if (!nombre || !email) return res.status(400).json({ error: 'Nombre y email son obligatorios.' });
+    const body = req.body || {};
+    if (!origenValido(req)) return res.status(403).json({ error: 'Origen no permitido.' });
+    const motivo = motivoRechazo(body);
+    if (motivo) return res.status(400).json({ error: `Revisá el campo: ${motivo}.` });
+    const nombre = limpiar(body.nombre, 80);
+    const email  = String(body.email).trim().toLowerCase();
+    const tel    = limpiar(body.tel, 30);
+    // Limpia los módulos (títulos, ítems y notas van al HTML de los mails)
+    const mods = {};
+    Object.entries(body.mods || {}).slice(0, 8).forEach(([id, m]) => {
+      if (!m || typeof m !== 'object') return;
+      mods[id] = {
+        title:  limpiar(m.title, 80),
+        checks: Array.isArray(m.checks) ? m.checks.slice(0, 12).map((c) => limpiar(c, 120)).filter(Boolean) : [],
+        nota:   limpiar(m.nota, 300),
+      };
+    });
+
+    // Freno de abuso: mismo email en las últimas 24 h → no reenviar; más de 10 leads por hora → cortar
+    const hace1h  = new Date(Date.now() - 3600e3).toISOString();
+    const hace24h = new Date(Date.now() - 86400e3).toISOString();
+    const [{ count: mismoMail }, { count: ultimaHora }] = await Promise.all([
+      supabase.from('leads').select('id', { count: 'exact', head: true }).eq('email', email).gte('created_at', hace24h),
+      supabase.from('leads').select('id', { count: 'exact', head: true }).gte('created_at', hace1h),
+    ]);
+    if ((ultimaHora || 0) >= 10) return res.status(429).json({ error: 'Demasiadas solicitudes, probá más tarde.' });
+    if ((mismoMail || 0) >= 1) return res.status(200).json({ status: 'ok', duplicado: true });
 
     // ── 1. Cargar precios desde Supabase ──────────────────────────
     const { data: preciosRows } = await supabase.from('precios').select('key,valor');
@@ -70,6 +96,8 @@ export default async function handler(req, res) {
       modulosDetalle.push({ title: mod.title, items: mod.checks||[], itemsValores, nota: mod.nota||'', subtotal });
     });
 
+    if (!modulosSeleccionados.length) return res.status(400).json({ error: 'Elegí al menos un módulo.' });
+
     const totalUSD = exchangeRate > 0 ? Math.round(totalARS / exchangeRate) : 0;
 
     // ── 3. Guardar en Supabase ────────────────────────────────────
@@ -80,7 +108,7 @@ export default async function handler(req, res) {
         modulosDetalle.map(m => [m.title, { items: m.items, nota: m.nota, subtotal: m.subtotal }])
       ),
       estado: 'nuevo', fuente: 'wizard-web',
-      raw_payload: { ...req.body, totalARS, totalUSD },
+      raw_payload: { nombre, email, tel, mods, totalARS, totalUSD },
     }).select().single();
 
     // ── 4. Mail AL CLIENTE ────────────────────────────────────────

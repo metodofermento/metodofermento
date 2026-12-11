@@ -13,7 +13,10 @@ const transporter = nodemailer.createTransport({
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-  if (req.headers['x-celestia'] !== 'aviso') return res.status(403).json({ error: 'No autorizado' });
+  // Clave compartida con chefprivado.ar (variable AVISO_SECRET en los dos proyectos de Vercel).
+  // Mientras no esté cargada, acepta la clave vieja para no cortar los avisos.
+  const clave = process.env.AVISO_SECRET || 'aviso';
+  if (req.headers['x-celestia'] !== clave) return res.status(403).json({ error: 'No autorizado' });
   const { asunto, html, replyTo } = req.body || {};
   if (!asunto || !html) return res.status(400).json({ error: 'Faltan asunto o html' });
   try {
